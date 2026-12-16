@@ -25,6 +25,8 @@ const iso = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0
 const hoje = () => iso(new Date());
 function dt(s) { if (!s) return null; const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d || 1); }
 const addDias = (s, n) => { const d = dt(s); d.setDate(d.getDate() + n); return iso(d); };
+// dia "d" do mês "m" (pode ser negativo ou passar de 11); se o mês for curto, fica no último dia dele
+const diaNoMes = (y, m, d) => new Date(y, m, Math.min(d, new Date(y, m + 1, 0).getDate()));
 const diasEntre = (a, b) => Math.round((dt(b) - dt(a)) / 864e5);
 const fmtData = s => s ? s.split('-').reverse().join('/') : '–';
 const MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
@@ -69,6 +71,16 @@ const DB = {
   del(store, k) { return this._tx(store, 'readwrite', s => s.delete(k)); },
   limpar(store) { return this._tx(store, 'readwrite', s => s.clear()); },
   chaves(store) { return this._tx(store, 'readonly', s => s.getAllKeys()); },
+  // várias gravações numa transação só: ou grava tudo, ou nada muda
+  lote(stores, fn) {
+    return new Promise((ok, erro) => {
+      const tx = this.db.transaction(stores, 'readwrite'), st = {};
+      for (const s of stores) st[s] = tx.objectStore(s);
+      tx.oncomplete = () => ok();
+      tx.onabort = () => erro(tx.error || new Error('gravação cancelada'));
+      try { fn(st); } catch (e) { tx.abort(); }
+    });
+  },
 };
 
 let S = null;   // estado da obra em memória
@@ -80,23 +92,35 @@ function salvar() {
   return salvando;
 }
 
-/* Fotos e PDFs: imagens são reduzidas (lado maior 1600 px) para caberem bem no iPhone e no backup */
-async function comprimir(file) {
-  if (!file.type.startsWith('image/')) return {blob: file, mime: file.type || 'application/octet-stream', nome: file.name || 'arquivo'};
-  try {
-    const img = await createImageBitmap(file);
-    const max = 1600, k = Math.min(1, max / Math.max(img.width, img.height));
-    const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
-    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-    const blob = await new Promise(r => c.toBlob(b => r(b), 'image/jpeg', 0.78));
-    if (blob) return {blob, mime: 'image/jpeg', nome: (file.name || 'foto').replace(/\.\w+$/, '') + '.jpg'};
-  } catch (e) { /* formato que o navegador não abre: guarda como veio */ }
-  return {blob: file, mime: file.type || 'image/jpeg', nome: file.name || 'foto.jpg'};
+/* Fotos e PDFs: imagens são reduzidas (lado maior 1600 px) para caberem bem no iPhone e no backup.
+   Se não der para reduzir, o arquivo volta marcado ("grande") para o app perguntar antes de guardar. */
+const LIMITE_ARQUIVO = 3 * 1024 * 1024;
+function abrirImagem(file) {
+  const porElemento = () => new Promise((ok, erro) => {
+    const u = URL.createObjectURL(file), img = new Image();
+    img.onload = () => { ok(img); setTimeout(() => URL.revokeObjectURL(u), 1000); };
+    img.onerror = () => { URL.revokeObjectURL(u); erro(new Error('imagem ilegível')); };
+    img.src = u;
+  });
+  return window.createImageBitmap ? createImageBitmap(file).catch(porElemento) : porElemento();
 }
-async function guardarArquivo(file) {
-  const a = await comprimir(file); const id = uid();
-  await DB.put('arquivos', id, a);
-  return {id, nome: a.nome, mime: a.mime};
+async function comprimir(file) {
+  const nome = file.name || 'arquivo';
+  if (!file.type.startsWith('image/')) return {blob: file, mime: file.type || 'application/octet-stream', nome, grande: file.size > LIMITE_ARQUIVO};
+  try {
+    const img = await abrirImagem(file);
+    const w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+    const k = Math.min(1, 1600 / Math.max(w, h));
+    const c = document.createElement('canvas'); c.width = Math.round(w * k); c.height = Math.round(h * k);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    if (img.close) img.close();
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.78));
+    if (blob && blob.size) {
+      if (k === 1 && file.size <= blob.size) return {blob: file, mime: file.type, nome, grande: file.size > LIMITE_ARQUIVO};
+      return {blob, mime: 'image/jpeg', nome: nome.replace(/\.\w+$/, '') + '.jpg', grande: false};
+    }
+  } catch (e) { console.warn('não deu para reduzir a imagem', e); }
+  return {blob: file, mime: file.type || 'image/jpeg', nome, grande: file.size > LIMITE_ARQUIVO, naoReduziu: true};
 }
 const urlCache = {};
 async function urlArquivo(id) {
@@ -151,15 +175,34 @@ function montarEtapas(pavimentos, extras) {
 
 const ENCARGOS_PADRAO = {inss: 20, rat: 3, terceiros: 5.8, fgts: 8, decimo: 8.33, ferias: 11.11, multa: 3.2};
 
+const VERSAO_ESTADO = 3;
 function estadoVazio() {
   return {
-    versao: 2, configurado: false, temExemplo: false,
+    versao: VERSAO_ESTADO, configurado: false, temExemplo: false,
     config: {nome: 'Minha obra', area: 0, pavimentos: 1, extras: [], orcamento: 0, reservaPct: 10, reserva: 0,
              inicio: hoje(), fim: hoje(), inicialTotal: 0, inicialData: hoje(), tema: 'auto'},
     etapas: [], lancamentos: [], cotacoes: [], equipe: [], encargos: {...ENCARGOS_PADRAO}, folhas: [], diario: [],
-    ultimoBackup: null, lembreteAte: null,
+    pagtosEquipe: [], ultimoBackup: null, lembreteAte: null,
   };
 }
+
+/* Estado gravado por versões antigas do app (no aparelho ou em backup) → formato atual.
+   Versão 3: material em estoque nos gastos, provisões da folha guardadas e pagamentos de 13º/férias/rescisão.
+   As folhas da versão 2 não têm "provisao": elas lançaram tudo como gasto e continuam valendo assim. */
+function migrarEstado(st) {
+  if (!st || typeof st !== 'object') return st;
+  const base = estadoVazio();
+  for (const k of Object.keys(base)) if (st[k] === undefined) st[k] = base[k];
+  st.config = {...base.config, ...st.config};
+  st.encargos = {...ENCARGOS_PADRAO, ...st.encargos};
+  for (const k of ['etapas', 'lancamentos', 'cotacoes', 'equipe', 'folhas', 'diario', 'pagtosEquipe']) if (!Array.isArray(st[k])) st[k] = [];
+  for (const l of st.lancamentos) { if (l.estoque && typeof l.pctCompra !== 'number') l.pctCompra = 0; }
+  for (const d of st.diario) if (!Array.isArray(d.fotos)) d.fotos = [];
+  st.versao = VERSAO_ESTADO;
+  return st;
+}
+/* ids de todas as fotos e notas que o estado usa */
+const idsDeArquivos = st => [...st.lancamentos.filter(l => l.anexo).map(l => l.anexo.id), ...st.diario.flatMap(d => d.fotos.map(f => f.id))];
 
 /* Monta a obra inteira a partir das respostas:
    r = {nome, area, pavimentos, extras[], orcamento, reservaPct, inicio, fim, status{idEtapa: 'nao'|'fazendo'|'pronta'}, gasto} */
@@ -262,23 +305,28 @@ async function imagemExemplo(titulo, linhas, cor = '#E9E1D3') {
 
 async function criarExemplo() {
   const h = new Date();
-  const ini = new Date(h); ini.setMonth(ini.getMonth() - 8); ini.setDate(1);
-  const fim = new Date(h); fim.setMonth(fim.getMonth() + 9); fim.setDate(28);
+  const ini = new Date(h.getFullYear(), h.getMonth() - 8, 1), fim = new Date(h.getFullYear(), h.getMonth() + 9, 28);
   const r = {nome: 'Casa Exemplo', area: 220, pavimentos: 1, extras: ['piscina', 'gourmet'], orcamento: 600000, reservaPct: 10,
              inicio: iso(ini), fim: iso(fim), status: {}, gasto: 0};
   S = gerarObra(r);
-  // avanço coerente com o cronograma, um pouco atrasado
+  // avanço coerente com o cronograma e uns 20 dias atrasado ("Atenção"), em qualquer dia em que o exemplo for aberto:
+  // testa o avanço de algumas datas um pouco para trás e fica com a que dá o atraso mais perto de 20 dias
+  const avancoEm = dias => {
+    const ref = dt(addDias(hoje(), -dias));
+    for (const e of S.etapas) {
+      const f = fracao(ref, e.iniPrev, e.fimPrev);
+      e.pct = f >= 1 ? 100 : Math.min(95, Math.round(f * 20) * 5);
+      if (e.id === 'cobertura') e.pct = Math.min(e.pct, 20);   // uma etapa mais atrasada, para o exemplo ter alerta
+    }
+    return Math.round((h - dataEquivalente(valorPronto())) / 864e5);
+  };
+  let melhor = 0;
+  for (let dias = 0; dias <= 30; dias++) if (Math.abs(avancoEm(dias) - 20) < Math.abs(avancoEm(melhor) - 20)) melhor = dias;
+  avancoEm(melhor);
   for (const e of S.etapas) {
-    const f = fracao(h, e.iniPrev, e.fimPrev);
-    e.pct = f >= 1 ? 100 : Math.max(0, Math.round(f * 80 / 5) * 5);
-    if (e.id === 'cobertura') e.pct = Math.min(e.pct, 20);
     if (e.pct > 0) e.iniReal = e.iniPrev;
-    if (e.pct >= 100) e.fimReal = addDias(e.fimPrev, 6);
+    if (e.pct >= 100) { const fr = addDias(e.fimPrev, 6); e.fimReal = fr < hoje() ? fr : hoje(); }
   }
-  const va = S.etapas.reduce((a, e) => a + e.orcado * e.pct / 100, 0);
-  S.config.inicialTotal = Math.round(va * 1.06 / 1000) * 1000;
-  S.config.inicialData = addDias(hoje(), -21);
-  gerarGastoAnterior();
   S.equipe = [
     {id: uid(), nome: 'Pedreiro A', funcao: 'Pedreiro', salario: 2600, beneficios: 0},
     {id: uid(), nome: 'Pedreiro B', funcao: 'Pedreiro', salario: 2600, beneficios: 0},
@@ -292,23 +340,30 @@ async function criarExemplo() {
     [15, 'reboco', 'material', 'Depósito Bom Preço', 'Cimento, cal e areia para chapisco', 3850, true],
     [11, 'hidraulica', 'material', 'Hidráulica Fácil', 'Tubos e conexões de água fria', 2740, true],
     [8, 'eletrica', 'material', 'Elétrica Luz', 'Eletrodutos e caixas 4x2', 1380, false],
+    [6, 'revest', 'material', 'Casa do Piso', 'Porcelanato 90×90 (150 m²), comprado na promoção', 19050, true, true],
     [5, 'reboco', 'outros', 'Locadora Obra Fácil', 'Aluguel de andaimes', 950, true],
   ];
-  for (const [n, et, tipo, forn, desc, valor, nota] of ex) {
+  for (const [n, et, tipo, forn, desc, valor, nota, estoque] of ex) {
     const l = {id: uid(), data: d(n), etapaId: alvo(et), tipo, fornecedor: forn, descricao: desc, valor, anexo: null};
-    if (nota) l.anexo = await imagemExemplo(forn, ['CUPOM / NOTA FISCAL', 'Data: ' + fmtData(d(n)), desc, '', 'TOTAL ' + brl2(valor)], '#FBF8F1');
+    if (estoque) { l.estoque = true; l.pctCompra = (etapaPorId(l.etapaId) || {}).pct || 0; }
+    if (nota) l.anexo = await imagemExemplo(forn, ['CUPOM / NOTA FISCAL', 'Data: ' + fmtData(d(n)), desc.slice(0, 34), '', 'TOTAL ' + brl2(valor)], '#FBF8F1');
     S.lancamentos.push(l);
   }
   registrarFolha(iso(new Date(h.getFullYear(), h.getMonth() - 1, 1)).slice(0, 7), d(10), andamento.length ? andamento : [S.etapas[0].id]);
+  // gasto antes do app: o bastante para a obra de exemplo ficar em "atenção leve" (cerca de R$ 1,05 por R$ 1,00)
+  const va = S.etapas.reduce((a, e) => a + e.orcado * e.pct / 100, 0);
+  S.config.inicialTotal = Math.max(0, Math.round((va * 1.05 - custoDaObraFeita()) / 1000) * 1000);
+  S.config.inicialData = addDias(hoje(), -21);
+  gerarGastoAnterior();
   S.cotacoes.push(
     {id: uid(), item: 'Telhado completo (madeira + telha + calhas)', etapaId: 'cobertura', escolhida: null, propostas: [
       {id: uid(), fornecedor: 'Madeireira Central', valor: 46000, prazo: '20 dias', pagamento: '30% + 3x', obs: 'Calha não inclusa'},
       {id: uid(), fornecedor: 'Telhas & Cia', valor: 43500, prazo: '35 dias', pagamento: 'À vista (-5%)', obs: 'Inclui calhas e rufos'},
       {id: uid(), fornecedor: 'Cobertura Forte', valor: 49200, prazo: '15 dias', pagamento: 'Entrada + 4x', obs: 'Inclui mão de obra'},
     ]},
-    {id: uid(), item: 'Porcelanato 90×90 (150 m²)', etapaId: 'revest', escolhida: null, propostas: [
+    {id: uid(), item: 'Porcelanato 90×90 (150 m²)', etapaId: 'revest', escolhida: 'piso-casa', propostas: [
       {id: uid(), fornecedor: 'Cerâmica Boa Vista', valor: 21000, prazo: 'Pronta entrega', pagamento: '10x sem juros', obs: 'R$ 140/m²'},
-      {id: uid(), fornecedor: 'Casa do Piso', valor: 19050, prazo: '25 dias', pagamento: 'Pix -3%', obs: 'R$ 127/m², mesma linha'},
+      {id: 'piso-casa', fornecedor: 'Casa do Piso', valor: 19050, prazo: '25 dias', pagamento: 'Pix -3%', obs: 'R$ 127/m², mesma linha'},
     ]});
   S.diario.push(
     {id: uid(), data: d(3), etapaId: alvo('reboco'), texto: 'Começou o chapisco nas paredes da sala e dos quartos. Chegaram 40 sacos de cimento.',

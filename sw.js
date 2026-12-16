@@ -1,10 +1,10 @@
 // Guarda o app no aparelho para abrir mesmo sem sinal na obra.
 // Ao mudar qualquer arquivo do app, aumente a VERSAO para os aparelhos baixarem a nova.
-const VERSAO = 'minha-obra-v2';
+const VERSAO = 'minha-obra-v3';
 const ARQUIVOS = [
   './', './index.html', './manifest.webmanifest', './css/app.css',
   './js/dados.js', './js/calculos.js', './js/interpretador.js', './js/app.js',
-  './vendor/chart.umd.min.js', './vendor/xlsx.full.min.js',
+  './vendor/chart.umd.min.js', './vendor/xlsx.full.min.js', './vendor/fflate.min.js',
   './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png',
 ];
 
