@@ -1,6 +1,6 @@
 // Guarda o app no aparelho para abrir mesmo sem sinal na obra.
 // Ao mudar qualquer arquivo do app, aumente a VERSAO para os aparelhos baixarem a nova.
-const VERSAO = 'minha-obra-v1';
+const VERSAO = 'minha-obra-v2';
 const ARQUIVOS = [
   './', './index.html', './manifest.webmanifest', './css/app.css',
   './js/dados.js', './js/calculos.js', './js/interpretador.js', './js/app.js',

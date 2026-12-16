@@ -204,18 +204,41 @@ function recalcularCronograma() {
 function gerarGastoAnterior() {
   S.lancamentos = S.lancamentos.filter(l => !l.inicial);
   const total = +S.config.inicialTotal || 0;
-  if (!total) return;
+  if (!total || !S.etapas.length) return;
   const data = S.config.inicialData || hoje();
-  let pesos = S.etapas.map(e => ({e, p: e.orcado * e.pct / 100})).filter(x => x.p > 0);
-  if (!pesos.length) pesos = S.etapas.map(e => ({e, p: e.orcado * fracao(dt(data), e.iniPrev, e.fimPrev)})).filter(x => x.p > 0);
-  if (!pesos.length) pesos = [{e: S.etapas[0], p: 1}];
-  const soma = pesos.reduce((a, x) => a + x.p, 0);
+  const partes = new Map();                                       // etapa → parte estimada do gasto anterior
+  const dividir = (lista, valor, peso) => {                       // reparte "valor" na proporção de "peso"
+    const soma = lista.reduce((a, e) => a + peso(e), 0);
+    if (soma > 0) lista.forEach(e => partes.set(e, (partes.get(e) || 0) + valor * peso(e) / soma));
+  };
+  const pronto = e => e.orcado * e.pct / 100;                     // quanto vale o que já está feito na etapa
+  const falta = e => e.orcado - pronto(e);
+  const comecadas = S.etapas.filter(e => e.pct > 0);
+  const va = comecadas.reduce((a, e) => a + pronto(e), 0);
+  if (va > 0) {
+    // 1) cada etapa começada recebe o valor do que já está pronto nela
+    dividir(comecadas, Math.min(total, va), pronto);
+    let sobra = total - va;
+    // 2) gastou mais do que o pronto? O comum é material comprado antes, para as etapas em andamento
+    //    (até o previsto de cada uma). Assim as etapas terminadas não aparecem "estouradas" por uma estimativa.
+    const andamento = comecadas.filter(e => e.pct < 100);
+    const cabe = andamento.reduce((a, e) => a + falta(e), 0);
+    if (sobra > 0 && cabe > 0) { const v = Math.min(sobra, cabe); dividir(andamento, v, falta); sobra -= v; }
+    // 3) ainda sobrou: aí as etapas começadas passaram do previsto de verdade
+    if (sobra > 0) dividir(comecadas, sobra, pronto);
+  } else {
+    // nada marcado como começado: segue o cronograma até a data; sem isso, tudo na primeira etapa
+    const previstoAte = e => e.orcado * fracao(dt(data), e.iniPrev, e.fimPrev);
+    if (S.etapas.some(e => previstoAte(e) > 0)) dividir(S.etapas, total, previstoAte); else partes.set(S.etapas[0], total);
+  }
+  // centavos: arredonda cada parte e a última fecha o total exato
+  const lista = [...partes].filter(([, v]) => v > 0);
   let resto = total;
-  pesos.forEach((x, i) => {
-    const v = i === pesos.length - 1 ? resto : Math.round(total * x.p / soma);
-    resto -= v;
-    S.lancamentos.push({id: uid(), data, etapaId: x.e.id, tipo: 'inicial', inicial: true, fornecedor: 'Vários (antes do app)',
-      descricao: 'Gasto acumulado até ' + fmtData(data) + ' (estimado)', valor: v, anexo: null});
+  lista.forEach(([e, v], i) => {
+    const valor = i === lista.length - 1 ? resto : Math.round(v);
+    resto -= valor;
+    S.lancamentos.push({id: uid(), data, etapaId: e.id, tipo: 'inicial', inicial: true, fornecedor: 'Vários (antes do app)',
+      descricao: 'Gasto acumulado até ' + fmtData(data) + ' (estimado)', valor, anexo: null});
   });
 }
 
