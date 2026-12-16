@@ -1,0 +1,9 @@
+# nada de dados pessoais ou arquivos locais no repositório público
+.claude/
+*.json.bak
+backup-*.json
+planilha-*.xlsx
+GUIA-*.md
+.DS_Store
+Thumbs.db
+desktop.ini
